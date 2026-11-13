@@ -719,6 +719,18 @@ async function api(req: IncomingMessage, res: ServerResponse) {
       tunnelUrl: secureTunnelUrl(req),
     });
   }
+  if (req.method === "POST" && url.pathname === "/pair/clients/name") {
+    const token = bearer(req);
+    const client = token ? store.findClientByToken(token) : null;
+    if (!client) return json(res, 401, { error: "invalid_client_token" });
+    const sealedName =
+      typeof input?.sealedName === "string" ? input.sealedName.slice(0, 4096) : "";
+    if (!sealedName) return json(res, 400, { error: "sealed_name_required" });
+    store.setClientSealedName(client.id, sealedName);
+    res.writeHead(204);
+    res.end();
+    return;
+  }
   if (req.method === "GET" && url.pathname === "/pair/clients") {
     const token = bearer(req);
     const client = token ? store.findClientByToken(token) : null;

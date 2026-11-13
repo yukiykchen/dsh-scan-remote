@@ -349,6 +349,14 @@ export class Store {
     }));
   }
 
+  setClientSealedName(clientId: string, sealedName: string): boolean {
+    return this.db
+      .prepare(
+        "UPDATE client_tokens SET sealed_name = ? WHERE id = ? AND revoked_at IS NULL",
+      )
+      .run(sealedName, clientId).changes > 0;
+  }
+
   listClients(hostId: string): Array<{
     id: string;
     sealedName: string | null;
