@@ -119,6 +119,12 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS access_sessions_host_started ON access_sessions(host_id, started_at DESC);
     `);
+    // 3.0 起手机名是密文；老库没有这一列
+    try {
+      this.db.exec("ALTER TABLE client_tokens ADD COLUMN sealed_name TEXT");
+    } catch {
+      // already present
+    }
     this.cleanupExpired();
     // 进程重启后没有还活着的隧道；残留的 open session 不能算“手机在线”
     this.db
@@ -167,6 +173,7 @@ export class Store {
     pairId: string,
     claimToken: string,
     info: AccessClientInfo,
+    sealedName?: string | null,
   ):
     | {
         hostId: string;
@@ -210,7 +217,7 @@ export class Store {
       const tx = this.db.transaction(() => {
         this.db
           .prepare(
-            "INSERT INTO client_tokens VALUES (?, ?, ?, ?, ?, ?, NULL)",
+            "INSERT INTO client_tokens (id, host_id, token_hash, device_label, platform, created_at, revoked_at, sealed_name) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)",
           )
           .run(
             clientId,
@@ -219,6 +226,7 @@ export class Store {
             info.deviceLabel,
             info.platform,
             now,
+            sealedName ?? null,
           );
         this.db
           .prepare("UPDATE pair_sessions SET client_id = ? WHERE id = ?")
@@ -244,7 +252,7 @@ export class Store {
         .run(hostId, row.host_name, now);
       this.db
         .prepare(
-          "INSERT INTO client_tokens VALUES (?, ?, ?, ?, ?, ?, NULL)",
+          "INSERT INTO client_tokens (id, host_id, token_hash, device_label, platform, created_at, revoked_at, sealed_name) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)",
         )
         .run(
           clientId,
@@ -253,6 +261,7 @@ export class Store {
           info.deviceLabel,
           info.platform,
           now,
+          sealedName ?? null,
         );
       this.db
         .prepare(
@@ -338,6 +347,71 @@ export class Store {
       lastSeenAt: row.lastSeenAt == null ? null : Number(row.lastSeenAt),
       online: Number(row.online) === 1,
     }));
+  }
+
+  listClients(hostId: string): Array<{
+    id: string;
+    sealedName: string | null;
+    addedAt: number;
+    online: boolean;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT c.id, c.sealed_name sealedName, c.created_at addedAt,
+           EXISTS(
+             SELECT 1 FROM access_sessions a
+             WHERE a.client_id = c.id AND a.ended_reason IS NULL
+           ) online
+         FROM client_tokens c
+         WHERE c.host_id = ? AND c.revoked_at IS NULL
+         ORDER BY c.created_at`,
+      )
+      .all(hostId) as Array<any>;
+    return rows.map((row) => ({
+      id: String(row.id),
+      sealedName: row.sealedName == null ? null : String(row.sealedName),
+      addedAt: Number(row.addedAt),
+      online: Number(row.online) === 1,
+    }));
+  }
+
+  /** 解散整组：撤销全部手机凭据、结束会话、清掉电脑 token */
+  revokeGroup(hostId: string): { clientIds: string[]; accessSessionIds: string[] } {
+    const clientIds = this.revokeClientTokens(hostId);
+    const accessSessionIds = (
+      this.db
+        .prepare(
+          "SELECT id FROM access_sessions WHERE host_id = ? AND ended_reason IS NULL",
+        )
+        .all(hostId) as Array<{ id: string }>
+    ).map((row) => row.id);
+    const tx = this.db.transaction(() => {
+      this.db
+        .prepare(
+          "UPDATE access_sessions SET ended_reason = 'revoked' WHERE host_id = ? AND ended_reason IS NULL",
+        )
+        .run(hostId);
+      this.db
+        .prepare("UPDATE hosts SET host_token_hash = NULL WHERE id = ?")
+        .run(hostId);
+    });
+    tx();
+    return { clientIds, accessSessionIds };
+  }
+
+  /** 把一台电脑从组里移除；手机凭据保留，电脑可以重新配对 */
+  removeHost(hostId: string): boolean {
+    if (!this.host(hostId)) return false;
+    const tx = this.db.transaction(() => {
+      this.db
+        .prepare(
+          "UPDATE access_sessions SET ended_reason = 'removed' WHERE host_id = ? AND ended_reason IS NULL",
+        )
+        .run(hostId);
+      this.db.prepare("DELETE FROM hosts WHERE id = ?").run(hostId);
+    });
+    tx();
+    return true;
   }
 
   revokeDevice(
